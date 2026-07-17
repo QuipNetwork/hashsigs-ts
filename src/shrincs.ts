@@ -13,25 +13,26 @@
 // GNU Affero General Public License for more details.
 
 /**
- * Noble-style SHRINCS facade over `@quip.network/hashsigs-wasm`.
+ * SHRINCS — the stateful hash-based signature scheme (noble-style facade).
  *
- * Naming convention: unqualified `sign`/`verify` are the STATEFUL path —
- * the scheme's native mode; the sphincs-style few-time ops carry the
- * `Stateless` qualifier. Sign ops are module-level free functions taking
- * the keys HANDLE, never raw secret bytes: the leaf counter lives inside
- * the key, handles are passed by reference and cannot be cloned or
- * serialized, so there is exactly one counter no matter how many
- * functions the handle passes through — `sign(msg, keys)` mutates the
- * same wasm-side counter a method form would.
+ * This module is the stateful scheme only; its sibling
+ * `@quip.network/hashsigs/sphincs-c` is the stateless few-time scheme
+ * carried by the same keypair. Per-scheme modules each export an
+ * unqualified `Signature` — alias at import when using both:
+ * `import type { Signature as ShrincsSignature } from '.../shrincs'`.
  *
- * Conventions otherwise match @noble/post-quantum (slh-dsa): `Uint8Array`
- * in/out, message first in sign ops, `verify*(signature, message,
- * publicKey)` — signature first, key last. Signatures and public keys
- * keep the Rust DTO structure with every hex leaf converted to
- * `Uint8Array` (SHRINCS has no canonical flat byte layout; if hashsigs-rs
- * ever defines one, encode()/decode() get added here). Secret material
- * stays in wasm memory; `destroy()` zeroizes deterministically, and
- * `[Symbol.dispose]` is wired for `using`.
+ * Sign ops are module-level free functions taking the keys HANDLE, never
+ * raw secret bytes: the leaf counter lives inside the key, handles are
+ * passed by reference and cannot be cloned or serialized, so there is
+ * exactly one counter no matter how many functions the handle passes
+ * through.
+ *
+ * Conventions match @noble/post-quantum (slh-dsa): `Uint8Array` in/out,
+ * message first in sign ops, `verify(signature, message, publicKey)` —
+ * signature first, key last. Signatures and public keys keep the Rust DTO
+ * structure with every hex leaf converted to `Uint8Array`. Secret
+ * material stays in wasm memory; `destroy()` zeroizes deterministically,
+ * and `[Symbol.dispose]` is wired for `using`.
  *
  * This module is ESM-only and initializes the wasm at import time via
  * top-level await, so every exported function is synchronous after import.
@@ -44,168 +45,43 @@
  * ERR_HANDLE_DESTROYED).
  *
  * The full raw hex API (accounts, rotation, action contexts, message-hash
- * functions) stays reachable via the `raw` namespace export.
+ * functions) stays reachable via the `raw` namespace export (here only;
+ * sphincs-c stays minimal).
  */
 
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
-import {
-  loadShrincsWasm,
-  type ShrincsExportedSigningKey,
-  type ShrincsPublicKey,
-  type ShrincsWasmModule,
-  type StatefulSignature,
-  type StatelessSignature,
+import { bytesToHex } from "@noble/hashes/utils";
+import type {
+  ShrincsPublicKey,
+  StatefulSignature,
 } from "@quip.network/hashsigs-wasm";
+import {
+  fromBytesDeep,
+  getInner,
+  ShrincsKeys,
+  toBytesDeep,
+  wasm,
+  type DeepBytes,
+  type PublicKey,
+  type ShrincsExportedSigningKey,
+} from "./internal/keys";
 
-const wasm = await loadShrincsWasm();
+export {
+  ShrincsKeys,
+  utils,
+  type DeepBytes,
+  type DeepHex,
+  type PublicKey,
+  type ShrincsExportedSigningKey,
+} from "./internal/keys";
 
-// Not InstanceType<...WasmShrincsKeypair>: the class has a private
-// constructor, which InstanceType's `new (...) => any` constraint rejects.
-type WasmKeypair = ReturnType<ShrincsWasmModule["shrincsKeygen"]>;
-
-/**
- * Maps every hex-string leaf of a wasm DTO to `Uint8Array`, preserving
- * structure. Numbers/booleans pass through untouched.
- */
-export type DeepBytes<T> = T extends string
-  ? Uint8Array
-  : T extends Uint8Array
-    ? T
-    : T extends readonly (infer U)[]
-      ? DeepBytes<U>[]
-      : T extends object
-        ? { [K in keyof T]: DeepBytes<T[K]> }
-        : T;
-
-/** Inverse of {@link DeepBytes}: every `Uint8Array` leaf back to hex. */
-export type DeepHex<T> = T extends Uint8Array
-  ? string
-  : T extends readonly (infer U)[]
-    ? DeepHex<U>[]
-    : T extends object
-      ? { [K in keyof T]: DeepHex<T[K]> }
-      : T;
-
-// Pre-implementation audit (2026-07-16, hashsigs-wasm 0.2.0-rc1): every
-// string leaf reachable from ShrincsPublicKey, StatefulSignature and
-// StatelessSignature (incl. nested ForsSignature/ForsEntry/WotsCSignature/
-// HypertreeLayerSignature) is a Rust byte array serialized as
-// 0x-prefixed lowercase hex — seeds, roots, randomizers, chain/auth-path
-// nodes, hashes, commitments. There are no enum-ish or label string
-// fields, so generic recursion is safe. The wasm accepts both prefixed
-// and bare hex on input. Re-audit on every wasm bump (shrincs.test.ts
-// also asserts no string leaf survives conversion at runtime).
-function hexLeafToBytes(hex: string): Uint8Array {
-  return hexToBytes(
-    hex.startsWith("0x") || hex.startsWith("0X") ? hex.slice(2) : hex,
-  );
-}
-
-// Emit the wasm's native 0x-prefixed shape so toHexJson output is
-// interchangeable with raw-layer values.
-function bytesLeafToHex(bytes: Uint8Array): string {
-  return `0x${bytesToHex(bytes)}`;
-}
-
-function toBytesDeep(value: unknown): unknown {
-  if (typeof value === "string") return hexLeafToBytes(value);
-  if (Array.isArray(value)) return value.map(toBytesDeep);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, toBytesDeep(v)]),
-    );
-  }
-  return value;
-}
-
-function fromBytesDeep(value: unknown): unknown {
-  if (value instanceof Uint8Array) return bytesLeafToHex(value);
-  if (Array.isArray(value)) return value.map(fromBytesDeep);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, fromBytesDeep(v)]),
-    );
-  }
-  return value;
-}
-
-export type PublicKey = DeepBytes<ShrincsPublicKey>;
-/** A stateful SHRINCS signature — the scheme's default mode. */
+/** A stateful SHRINCS signature. */
 export type Signature = DeepBytes<StatefulSignature>;
-export type StatelessSig = DeepBytes<StatelessSignature>;
-export type { ShrincsExportedSigningKey };
-
-// Module-internal accessor to the wasm handle, leaked from the class's
-// static block so the sign/verify free functions can reach #inner without
-// exposing it (or any signing method) on the public surface.
-let getInner: (keys: ShrincsKeys) => WasmKeypair;
-
-/**
- * Handle to a SHRINCS keypair living in wasm memory: lifecycle and state
- * only — signing goes through the module-level {@link sign} /
- * {@link signAt} / {@link signStateless}. Obtain via {@link keygen} or
- * {@link importSigningKey}; release with `destroy()` or
- * `using keys = keygen(...)`.
- */
-export class ShrincsKeys {
-  #inner: WasmKeypair;
-
-  static {
-    getInner = (keys) => keys.#inner;
-  }
-
-  /** @internal use {@link keygen} or {@link importSigningKey} */
-  constructor(inner: WasmKeypair) {
-    this.#inner = inner;
-  }
-
-  getPublicKey(): PublicKey {
-    return toBytesDeep(this.#inner.publicKey()) as PublicKey;
-  }
-
-  /** Stateful signatures still available via {@link sign}. */
-  get remainingStatefulSignatures(): number {
-    return this.#inner.remainingStatefulSignatures;
-  }
-
-  /** Next monotonic stateful leaf index (non-secret). */
-  get nextStatefulLeafIndex(): number {
-    return this.#inner.nextStatefulLeafIndex;
-  }
-
-  /** Stateful signature budget fixed at keygen. */
-  get maxStatefulSignatures(): number {
-    return this.#inner.maxStatefulSignatures;
-  }
-
-  /**
-   * Serialize the full signing key as the opaque, versioned hex DTO.
-   * ⚠️ SECRET — anyone holding it can sign; store encrypted. Strings are
-   * not wipeable, so this is one of the places secret material crosses
-   * into JS-managed memory. Restore with {@link importSigningKey} (never
-   * with bare {@link keygen}, which resets the leaf counter).
-   */
-  export(): ShrincsExportedSigningKey {
-    return this.#inner.exportSigningKeyUnsafe();
-  }
-
-  /**
-   * Best-effort explicit wipe of the in-memory signing state; permanently
-   * invalidates this handle (subsequent calls throw ERR_HANDLE_DESTROYED).
-   */
-  destroy(): void {
-    this.#inner.destroy();
-  }
-
-  [Symbol.dispose](): void {
-    this.destroy();
-  }
-}
 
 /**
  * Derive a SHRINCS keypair from `seed`. Deterministic: the seed IS the key
  * — supply >= 32 bytes of cryptographically secure entropy and wipe it
  * (`seed.fill(0)`) when done. `maxStatefulSignatures` must be in 1..=4096.
+ * The same keypair also signs for the stateless sphincs-c scheme.
  * Throws ERR_SEED_TOO_SHORT / ERR_INVALID_INPUT.
  */
 export function keygen(
@@ -218,7 +94,7 @@ export function keygen(
 }
 
 /**
- * Restore a keypair from {@link ShrincsKeys.export}, preserving the leaf
+ * Restore a keypair from `ShrincsKeys.export()`, preserving the leaf
  * counter. Throws ERR_IMPORT_INVALID on version/consistency mismatch.
  */
 export function importSigningKey(
@@ -262,20 +138,6 @@ export function signAt(
 }
 
 /**
- * Stateless (SPHINCS-style few-time) signature — the explicit opt-in
- * path; no leaf consumed. Pure w.r.t. the key: safe to retry. Used for
- * recovery/rotation flows.
- */
-export function signStateless(
-  message: Uint8Array,
-  keys: ShrincsKeys,
-): StatelessSig {
-  return toBytesDeep(
-    getInner(keys).signStatelessRaw(bytesToHex(message)),
-  ) as StatelessSig;
-}
-
-/**
  * Verifies a stateful SHRINCS signature. Pure; returns false for invalid
  * signatures, throws only on malformed input. The `publicKey` argument is
  * the trust anchor: its own commitment is used as the expected
@@ -296,45 +158,10 @@ export function verify(
   );
 }
 
-/**
- * Verifies a stateless SHRINCS signature. Pure. Same trust model as
- * {@link verify}.
- */
-export function verifyStateless(
-  signature: StatelessSig,
-  message: Uint8Array,
-  publicKey: PublicKey,
-): boolean {
-  const pk = fromBytesDeep(publicKey) as ShrincsPublicKey;
-  return wasm.shrincsVerifyStatelessRaw(
-    pk.publicKeyCommitment,
-    pk,
-    bytesToHex(message),
-    fromBytesDeep(signature) as StatelessSignature,
-  );
-}
-
 /** Version of the loaded wasm module. */
 export function version(): string {
   return wasm.version();
 }
-
-function toHexJson<T>(value: T): DeepHex<T> {
-  return fromBytesDeep(value) as DeepHex<T>;
-}
-
-function fromHexJson<T>(value: T): DeepBytes<T> {
-  return toBytesDeep(value) as DeepBytes<T>;
-}
-
-/**
- * Above-and-beyond-the-base-layer helpers: noble's bare-hex codecs plus
- * JSON-transport converters. `toHexJson` turns a byte DTO back into the
- * wasm's native 0x-prefixed hex shape (interchangeable with raw-layer
- * values); `fromHexJson` is the inverse and accepts bare or 0x-prefixed
- * hex leaves.
- */
-export const utils = { bytesToHex, hexToBytes, toHexJson, fromHexJson };
 
 /**
  * The raw hex-string wasm API: accounts, rotation, action contexts,

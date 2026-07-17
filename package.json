@@ -14,11 +14,16 @@
     "./shrincs": {
       "types": "./dist/shrincs.d.mts",
       "import": "./dist/shrincs.mjs"
+    },
+    "./sphincs-c": {
+      "types": "./dist/sphincs-c.d.mts",
+      "import": "./dist/sphincs-c.mjs"
     }
   },
   "typesVersions": {
     "*": {
-      "shrincs": ["./dist/shrincs.d.mts"]
+      "shrincs": ["./dist/shrincs.d.mts"],
+      "sphincs-c": ["./dist/sphincs-c.d.mts"]
     }
   },
   "files": ["dist"],

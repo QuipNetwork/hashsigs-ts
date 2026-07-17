@@ -72,21 +72,6 @@ describe("shrincs facade", () => {
     expect(publicKey.publicKeyCommitment.length).toBe(32);
     assertNoStringLeaves(publicKey);
     assertNoStringLeaves(shrincs.sign(MESSAGE, keys).signature);
-    assertNoStringLeaves(shrincs.signStateless(MESSAGE, keys));
-  });
-
-  it("signStateless -> verifyStateless round-trips", () => {
-    using keys = shrincs.keygen(SEED, 8);
-    const publicKey = keys.getPublicKey();
-    const signature = shrincs.signStateless(MESSAGE, keys);
-
-    expect(shrincs.verifyStateless(signature, MESSAGE, publicKey)).toBe(true);
-
-    const tampered = MESSAGE.slice();
-    tampered[0] ^= 0x01;
-    expect(shrincs.verifyStateless(signature, tampered, publicKey)).toBe(false);
-    // Stateless signing consumes no leaf.
-    expect(keys.nextStatefulLeafIndex).toBe(1);
   });
 
   it("enforces the stateful budget and reports the error code", () => {
