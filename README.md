@@ -17,8 +17,7 @@ npm install @quip.network/hashsigs
 
 ## Usage
 
-The package has two entry points with a uniform noble-style byte API —
-`Uint8Array` in, `Uint8Array` out:
+The package has two entry points :
 
 ```typescript
 // WOTS+: pure TypeScript, synchronous. No wasm is loaded.
@@ -33,6 +32,11 @@ the `/shrincs` subpath.
 
 ### SHRINCS
 
+Unqualified `sign`/`verify` are the stateful path — the scheme's default
+mode; the SPHINCS-style few-time ops carry the `Stateless` qualifier and
+are the explicit opt-in (recovery/rotation flows). Sign ops are
+module-level and take the keys handle, never raw secret bytes.
+
 ```typescript
 import * as shrincs from '@quip.network/hashsigs/shrincs';
 
@@ -46,13 +50,16 @@ seed.fill(0); // the seed IS the key — wipe it once the handle exists
 const publicKey = keys.getPublicKey();
 const message = new TextEncoder().encode('hello');
 
-// Stateful signing consumes one leaf of the budget. Persist
-// nextStatefulLeafIndex BEFORE releasing the signature.
-const { signature, nextStatefulLeafIndex } = keys.signStateful(message);
-shrincs.verifyStateful(signature, message, publicKey); // true
+// Stateful signing consumes one leaf of the budget and advances the
+// counter inside `keys`. Persist keys.export() (encrypted) after each
+// signature, atomically, BEFORE releasing the signature — restoring from
+// a stale export rewinds the counter and reuses a one-time leaf.
+const { signature } = shrincs.sign(message, keys);
+shrincs.verify(signature, message, publicKey); // true
 
-// Stateless (recovery-path) signing has no budget.
-const recovery = keys.signStateless(message);
+// Stateless (SPHINCS-style few-time) signing has no budget and mutates
+// nothing — safe to retry.
+const recovery = shrincs.signStateless(message, keys);
 shrincs.verifyStateless(recovery, message, publicKey); // true
 
 // Transport/persist signatures and public keys as hex JSON:
@@ -62,7 +69,9 @@ const back = shrincs.utils.fromHexJson(JSON.parse(wire));
 
 Signing keys are handles into wasm memory, not byte arrays — stateful
 signing mutates the leaf counter, and copyable secret bytes would invite
-leaf reuse (which is key compromise). `keys.export()` returns the
+leaf reuse (which is key compromise). Handles pass by reference and
+cannot be cloned or serialized, so there is exactly one counter no matter
+how many functions the handle passes through. `keys.export()` returns the
 versioned storage DTO for backup/migration: **it contains secret
 material — store encrypted**, and restore with
 `shrincs.importSigningKey(...)`, never by re-running `keygen`.

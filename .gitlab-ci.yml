@@ -35,9 +35,11 @@ default:
   tags: [saas-linux-small-amd64]
 
 # Assert the built dist/ has both entry points and that shrincs.mjs kept
-# @quip.network/hashsigs-wasm external (no wasm bytes bundled in). Guards the
-# tsup parallel-config clean race (see _prompt_planning/gaps.md #2) from ever
-# reaching a published artifact.
+# @quip.network/hashsigs-wasm external (no wasm bytes bundled in). Guards
+# against a partial dist ever reaching a published artifact (historically:
+# tsup runs array configs via Promise.all, and a `clean: true` on one entry
+# could race and delete another entry's just-written output — cleaning now
+# happens in the build script, before tsup, but this gate stays).
 .assert-dist:
   script:
     - |

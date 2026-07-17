@@ -15,16 +15,23 @@
 /**
  * Noble-style SHRINCS facade over `@quip.network/hashsigs-wasm`.
  *
- * Conventions match @noble/post-quantum (slh-dsa): `Uint8Array` in/out,
- * `verify*(signature, message, publicKey)` — signature first, key last.
- * Signatures and public keys keep the Rust DTO structure with every hex
- * leaf converted to `Uint8Array` (SHRINCS has no canonical flat byte
- * layout; if hashsigs-rs ever defines one, encode()/decode() get added
- * here). Keys are a handle (`ShrincsKeys`), not bytes: stateful signing
- * mutates the leaf counter, and inert secret-key bytes would allow state
- * forking (leaf reuse = key compromise). Secret material stays in wasm
- * memory; `destroy()` zeroizes deterministically, and `[Symbol.dispose]`
- * is wired for `using`.
+ * Naming convention: unqualified `sign`/`verify` are the STATEFUL path —
+ * the scheme's native mode; the sphincs-style few-time ops carry the
+ * `Stateless` qualifier. Sign ops are module-level free functions taking
+ * the keys HANDLE, never raw secret bytes: the leaf counter lives inside
+ * the key, handles are passed by reference and cannot be cloned or
+ * serialized, so there is exactly one counter no matter how many
+ * functions the handle passes through — `sign(msg, keys)` mutates the
+ * same wasm-side counter a method form would.
+ *
+ * Conventions otherwise match @noble/post-quantum (slh-dsa): `Uint8Array`
+ * in/out, message first in sign ops, `verify*(signature, message,
+ * publicKey)` — signature first, key last. Signatures and public keys
+ * keep the Rust DTO structure with every hex leaf converted to
+ * `Uint8Array` (SHRINCS has no canonical flat byte layout; if hashsigs-rs
+ * ever defines one, encode()/decode() get added here). Secret material
+ * stays in wasm memory; `destroy()` zeroizes deterministically, and
+ * `[Symbol.dispose]` is wired for `using`.
  *
  * This module is ESM-only and initializes the wasm at import time via
  * top-level await, so every exported function is synchronous after import.
@@ -123,17 +130,29 @@ function fromBytesDeep(value: unknown): unknown {
 }
 
 export type PublicKey = DeepBytes<ShrincsPublicKey>;
-export type StatefulSig = DeepBytes<StatefulSignature>;
+/** A stateful SHRINCS signature — the scheme's default mode. */
+export type Signature = DeepBytes<StatefulSignature>;
 export type StatelessSig = DeepBytes<StatelessSignature>;
 export type { ShrincsExportedSigningKey };
 
+// Module-internal accessor to the wasm handle, leaked from the class's
+// static block so the sign/verify free functions can reach #inner without
+// exposing it (or any signing method) on the public surface.
+let getInner: (keys: ShrincsKeys) => WasmKeypair;
+
 /**
- * Handle to a SHRINCS keypair living in wasm memory. Obtain via
- * {@link keygen} or {@link importSigningKey}; release with `destroy()` or
+ * Handle to a SHRINCS keypair living in wasm memory: lifecycle and state
+ * only — signing goes through the module-level {@link sign} /
+ * {@link signAt} / {@link signStateless}. Obtain via {@link keygen} or
+ * {@link importSigningKey}; release with `destroy()` or
  * `using keys = keygen(...)`.
  */
 export class ShrincsKeys {
   #inner: WasmKeypair;
+
+  static {
+    getInner = (keys) => keys.#inner;
+  }
 
   /** @internal use {@link keygen} or {@link importSigningKey} */
   constructor(inner: WasmKeypair) {
@@ -144,15 +163,12 @@ export class ShrincsKeys {
     return toBytesDeep(this.#inner.publicKey()) as PublicKey;
   }
 
-  /** Stateful signatures still available via `signStateful`. */
+  /** Stateful signatures still available via {@link sign}. */
   get remainingStatefulSignatures(): number {
     return this.#inner.remainingStatefulSignatures;
   }
 
-  /**
-   * Next monotonic stateful leaf index (non-secret). Persist after each
-   * `signStateful`.
-   */
+  /** Next monotonic stateful leaf index (non-secret). */
   get nextStatefulLeafIndex(): number {
     return this.#inner.nextStatefulLeafIndex;
   }
@@ -163,50 +179,11 @@ export class ShrincsKeys {
   }
 
   /**
-   * Auto-advancing stateful signature: consumes the next unused leaf.
-   * Persist `nextStatefulLeafIndex` atomically BEFORE releasing the
-   * signature. Throws ERR_STATEFUL_LEAVES_EXHAUSTED once every leaf is
-   * spent.
-   */
-  signStateful(message: Uint8Array): {
-    signature: StatefulSig;
-    nextStatefulLeafIndex: number;
-  } {
-    const result = this.#inner.signStatefulRaw(bytesToHex(message));
-    return {
-      signature: toBytesDeep(result.signature) as StatefulSig,
-      nextStatefulLeafIndex: result.nextStatefulLeafIndex,
-    };
-  }
-
-  /**
-   * Expert escape hatch: deterministically sign at a caller-supplied leaf
-   * (`1..=maxStatefulSignatures`) without advancing the internal counter.
-   * The caller owns the leaf-reuse invariant (reuse = key compromise).
-   * Throws ERR_LEAF_OUT_OF_RANGE.
-   */
-  signStatefulAt(message: Uint8Array, leaf: number): StatefulSig {
-    return toBytesDeep(
-      this.#inner.signStatefulRawAt(bytesToHex(message), leaf),
-    ) as StatefulSig;
-  }
-
-  /**
-   * Stateless (recovery-path) signature: consumes no leaf, safe to repeat
-   * indefinitely.
-   */
-  signStateless(message: Uint8Array): StatelessSig {
-    return toBytesDeep(
-      this.#inner.signStatelessRaw(bytesToHex(message)),
-    ) as StatelessSig;
-  }
-
-  /**
    * Serialize the full signing key as the opaque, versioned hex DTO.
    * ⚠️ SECRET — anyone holding it can sign; store encrypted. Strings are
-   * not wipeable, so this is the one place secret material crosses into
-   * JS-managed memory. Restore with {@link importSigningKey} (never with
-   * bare {@link keygen}, which resets the leaf counter).
+   * not wipeable, so this is one of the places secret material crosses
+   * into JS-managed memory. Restore with {@link importSigningKey} (never
+   * with bare {@link keygen}, which resets the leaf counter).
    */
   export(): ShrincsExportedSigningKey {
     return this.#inner.exportSigningKeyUnsafe();
@@ -251,13 +228,62 @@ export function importSigningKey(
 }
 
 /**
- * Verify a stateful signature. The `publicKey` argument is the trust
- * anchor: its own commitment is used as the expected commitment, so pin
- * `publicKey` itself (or compare `publicKey.publicKeyCommitment` against
- * your stored value before calling).
+ * Stateful SHRINCS signature — the scheme's default path. Mutates `keys`:
+ * consumes the next unused leaf (budget: maxStatefulSignatures) and
+ * advances the counter. Takes the keys handle, never raw secret bytes.
+ * Persist export() after each signature. Throws
+ * ERR_STATEFUL_LEAVES_EXHAUSTED when the budget is spent.
  */
-export function verifyStateful(
-  signature: StatefulSig,
+export function sign(
+  message: Uint8Array,
+  keys: ShrincsKeys,
+): { signature: Signature; nextStatefulLeafIndex: number } {
+  const result = getInner(keys).signStatefulRaw(bytesToHex(message));
+  return {
+    signature: toBytesDeep(result.signature) as Signature,
+    nextStatefulLeafIndex: result.nextStatefulLeafIndex,
+  };
+}
+
+/**
+ * Stateful signature at an explicit leaf (`1..=maxStatefulSignatures`),
+ * without advancing the counter. For chain-synchronized signing (use the
+ * account's expected nextStatefulLeafIndex). Caller owns the leaf-reuse
+ * invariant (reuse = key compromise). Throws ERR_LEAF_OUT_OF_RANGE.
+ */
+export function signAt(
+  message: Uint8Array,
+  keys: ShrincsKeys,
+  leaf: number,
+): Signature {
+  return toBytesDeep(
+    getInner(keys).signStatefulRawAt(bytesToHex(message), leaf),
+  ) as Signature;
+}
+
+/**
+ * Stateless (SPHINCS-style few-time) signature — the explicit opt-in
+ * path; no leaf consumed. Pure w.r.t. the key: safe to retry. Used for
+ * recovery/rotation flows.
+ */
+export function signStateless(
+  message: Uint8Array,
+  keys: ShrincsKeys,
+): StatelessSig {
+  return toBytesDeep(
+    getInner(keys).signStatelessRaw(bytesToHex(message)),
+  ) as StatelessSig;
+}
+
+/**
+ * Verifies a stateful SHRINCS signature. Pure; returns false for invalid
+ * signatures, throws only on malformed input. The `publicKey` argument is
+ * the trust anchor: its own commitment is used as the expected
+ * commitment, so pin `publicKey` itself (or compare
+ * `publicKey.publicKeyCommitment` against your stored value first).
+ */
+export function verify(
+  signature: Signature,
   message: Uint8Array,
   publicKey: PublicKey,
 ): boolean {
@@ -270,7 +296,10 @@ export function verifyStateful(
   );
 }
 
-/** Verify a stateless signature. Same trust model as {@link verifyStateful}. */
+/**
+ * Verifies a stateless SHRINCS signature. Pure. Same trust model as
+ * {@link verify}.
+ */
 export function verifyStateless(
   signature: StatelessSig,
   message: Uint8Array,

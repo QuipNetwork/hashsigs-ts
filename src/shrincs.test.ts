@@ -14,18 +14,11 @@
 
 // Facade tests exercise the Node loader path only; the browser loader is
 // the consumer bundler's job (guaranteed by `external` in tsup.config.ts).
+// Call shape matches the README: module-level sign/verify taking the keys
+// handle (`shrincs.sign(msg, keys)`), unqualified names = stateful path.
 
 import { describe, expect, it } from "vitest";
-import {
-  keygen,
-  importSigningKey,
-  raw,
-  ShrincsKeys,
-  utils,
-  verifyStateful,
-  verifyStateless,
-  version,
-} from "./shrincs";
+import * as shrincs from "./shrincs";
 
 // Deterministic 32-byte test seed (do not use for real keys).
 const SEED = new Uint8Array(32).fill(0xab);
@@ -47,54 +40,63 @@ function assertNoStringLeaves(value: unknown, path = "$"): void {
 }
 
 describe("shrincs facade", () => {
-  it("keygen -> signStateful -> verifyStateful round-trips", () => {
-    using keys = keygen(SEED, 8);
+  it("keygen -> sign -> verify round-trips", () => {
+    using keys = shrincs.keygen(SEED, 8);
     const publicKey = keys.getPublicKey();
-    expect(keys.nextStatefulLeafIndex).toBe(1);
 
-    const { signature, nextStatefulLeafIndex } = keys.signStateful(MESSAGE);
-    expect(nextStatefulLeafIndex).toBe(2);
-    expect(keys.nextStatefulLeafIndex).toBe(2);
+    const { signature } = shrincs.sign(MESSAGE, keys);
 
-    expect(verifyStateful(signature, MESSAGE, publicKey)).toBe(true);
+    expect(shrincs.verify(signature, MESSAGE, publicKey)).toBe(true);
 
     const tampered = MESSAGE.slice();
     tampered[0] ^= 0x01;
-    expect(verifyStateful(signature, tampered, publicKey)).toBe(false);
+    expect(shrincs.verify(signature, tampered, publicKey)).toBe(false);
+  });
+
+  it("sign advances the counter visible on the handle", () => {
+    // The handle is passed by reference: shrincs.sign mutates the same
+    // wasm-side counter the keys object reports.
+    using keys = shrincs.keygen(SEED, 8);
+    expect(keys.nextStatefulLeafIndex).toBe(1);
+
+    const { nextStatefulLeafIndex } = shrincs.sign(MESSAGE, keys);
+    expect(nextStatefulLeafIndex).toBe(2);
+    expect(keys.nextStatefulLeafIndex).toBe(2);
+    expect(keys.remainingStatefulSignatures).toBe(7);
   });
 
   it("returns byte leaves everywhere — no strings", () => {
-    using keys = keygen(SEED, 8);
+    using keys = shrincs.keygen(SEED, 8);
     const publicKey = keys.getPublicKey();
     expect(publicKey.publicKeyCommitment).toBeInstanceOf(Uint8Array);
     expect(publicKey.publicKeyCommitment.length).toBe(32);
     assertNoStringLeaves(publicKey);
-    assertNoStringLeaves(keys.signStateful(MESSAGE).signature);
-    assertNoStringLeaves(keys.signStateless(MESSAGE));
+    assertNoStringLeaves(shrincs.sign(MESSAGE, keys).signature);
+    assertNoStringLeaves(shrincs.signStateless(MESSAGE, keys));
   });
 
   it("signStateless -> verifyStateless round-trips", () => {
-    using keys = keygen(SEED, 8);
+    using keys = shrincs.keygen(SEED, 8);
     const publicKey = keys.getPublicKey();
-    const signature = keys.signStateless(MESSAGE);
+    const signature = shrincs.signStateless(MESSAGE, keys);
 
-    expect(verifyStateless(signature, MESSAGE, publicKey)).toBe(true);
+    expect(shrincs.verifyStateless(signature, MESSAGE, publicKey)).toBe(true);
 
     const tampered = MESSAGE.slice();
     tampered[0] ^= 0x01;
-    expect(verifyStateless(signature, tampered, publicKey)).toBe(false);
+    expect(shrincs.verifyStateless(signature, tampered, publicKey)).toBe(false);
     // Stateless signing consumes no leaf.
     expect(keys.nextStatefulLeafIndex).toBe(1);
   });
 
   it("enforces the stateful budget and reports the error code", () => {
-    using keys = keygen(SEED, 2);
-    keys.signStateful(MESSAGE);
-    keys.signStateful(MESSAGE);
+    using keys = shrincs.keygen(SEED, 2);
+    shrincs.sign(MESSAGE, keys);
+    shrincs.sign(MESSAGE, keys);
     expect(keys.remainingStatefulSignatures).toBe(0);
     try {
-      keys.signStateful(MESSAGE);
-      expect.unreachable("third signStateful must throw");
+      shrincs.sign(MESSAGE, keys);
+      expect.unreachable("third sign must throw");
     } catch (error) {
       expect((error as { code?: string }).code).toBe(
         "ERR_STATEFUL_LEAVES_EXHAUSTED",
@@ -102,55 +104,55 @@ describe("shrincs facade", () => {
     }
   });
 
-  it("signStatefulAt signs at an explicit leaf without advancing", () => {
-    using keys = keygen(SEED, 8);
+  it("signAt signs at an explicit leaf without advancing", () => {
+    using keys = shrincs.keygen(SEED, 8);
     const publicKey = keys.getPublicKey();
-    const signature = keys.signStatefulAt(MESSAGE, 5);
-    expect(verifyStateful(signature, MESSAGE, publicKey)).toBe(true);
+    const signature = shrincs.signAt(MESSAGE, keys, 5);
+    expect(shrincs.verify(signature, MESSAGE, publicKey)).toBe(true);
     expect(keys.nextStatefulLeafIndex).toBe(1);
   });
 
   it("export -> destroy -> importSigningKey preserves the leaf counter", () => {
-    const keys = keygen(SEED, 8);
+    const keys = shrincs.keygen(SEED, 8);
     const publicKey = keys.getPublicKey();
-    keys.signStateful(MESSAGE);
+    shrincs.sign(MESSAGE, keys);
     const exported = keys.export();
     keys.destroy();
-    expect(() => keys.signStateful(MESSAGE)).toThrowError();
+    expect(() => shrincs.sign(MESSAGE, keys)).toThrowError();
 
-    using restored = importSigningKey(exported);
-    expect(restored).toBeInstanceOf(ShrincsKeys);
+    using restored = shrincs.importSigningKey(exported);
+    expect(restored).toBeInstanceOf(shrincs.ShrincsKeys);
     expect(restored.nextStatefulLeafIndex).toBe(2);
-    const { signature, nextStatefulLeafIndex } = restored.signStateful(MESSAGE);
+    const { signature, nextStatefulLeafIndex } = shrincs.sign(MESSAGE, restored);
     expect(nextStatefulLeafIndex).toBe(3);
-    expect(verifyStateful(signature, MESSAGE, publicKey)).toBe(true);
+    expect(shrincs.verify(signature, MESSAGE, publicKey)).toBe(true);
   });
 
   it("utils hex-JSON round-trip is lossless", () => {
-    using keys = keygen(SEED, 8);
+    using keys = shrincs.keygen(SEED, 8);
     const publicKey = keys.getPublicKey();
-    const hexJson = utils.toHexJson(publicKey);
+    const hexJson = shrincs.utils.toHexJson(publicKey);
     expect(typeof hexJson.publicKeyCommitment).toBe("string");
     // JSON-transportable for real: survives stringify/parse.
-    const revived = utils.fromHexJson(
+    const revived = shrincs.utils.fromHexJson(
       JSON.parse(JSON.stringify(hexJson)) as typeof hexJson,
     );
     expect(revived).toEqual(publicKey);
   });
 
   it("exposes the raw wasm layer", async () => {
-    const rawWasm = await raw.loadShrincsWasm();
-    expect(rawWasm.version()).toBe(version());
+    const rawWasm = await shrincs.raw.loadShrincsWasm();
+    expect(rawWasm.version()).toBe(shrincs.version());
   });
 
   it("facade and raw APIs derive identical keys from the same seed", async () => {
-    using keys = keygen(SEED, 8);
-    const rawWasm = await raw.loadShrincsWasm();
-    const rawKeypair = rawWasm.shrincsKeygen(utils.bytesToHex(SEED), 8);
+    using keys = shrincs.keygen(SEED, 8);
+    const rawWasm = await shrincs.raw.loadShrincsWasm();
+    const rawKeypair = rawWasm.shrincsKeygen(shrincs.utils.bytesToHex(SEED), 8);
     try {
-      expect(utils.toHexJson(keys.getPublicKey()).publicKeyCommitment).toBe(
-        rawKeypair.publicKey().publicKeyCommitment,
-      );
+      expect(
+        shrincs.utils.toHexJson(keys.getPublicKey()).publicKeyCommitment,
+      ).toBe(rawKeypair.publicKey().publicKeyCommitment);
     } finally {
       rawKeypair.destroy();
     }
