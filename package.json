@@ -5,12 +5,29 @@
   "main": "dist/index.js",
   "module": "dist/index.mjs",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js"
+    },
+    "./shrincs": {
+      "types": "./dist/shrincs.d.mts",
+      "import": "./dist/shrincs.mjs"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "shrincs": ["./dist/shrincs.d.mts"]
+    }
+  },
   "files": ["dist"],
   "scripts": {
     "clean": "rm -rf dist coverage node_modules",
-    "build": "tsup",
+    "build": "rm -rf dist && tsup",
     "dev": "tsup --watch",
-    "test": "vitest",
+    "prepack": "npm run build",
+    "test": "vitest run",
     "test:watch": "vitest",
     "coverage": "vitest run --coverage"
   },
@@ -19,20 +36,21 @@
   "license": "AGPL-3.0-or-later",
   "repository": {
     "type": "git",
-    "url": "https://github.com/quipnetwork/hashsigs-ts"
+    "url": "git+https://gitlab.com/quip.network/hashsigs-ts.git"
   },
-  "homepage": "https://github.com/quipnetwork/hashsigs-ts#readme",
+  "homepage": "https://gitlab.com/quip.network/hashsigs-ts",
   "publishConfig": {
     "access": "public"
   },
   "dependencies": {
     "@noble/hashes": "^1.7.1",
+    "@quip.network/hashsigs-wasm": "0.2.0-rc1"
+  },
+  "devDependencies": {
     "@types/node": "^22.13.14",
+    "@vitest/coverage-v8": "3.0.9",
     "tsup": "^8.4.0",
     "typescript": "^5.8.2",
     "vitest": "^3.0.9"
-  },
-  "devDependencies": {
-    "@vitest/coverage-v8": "3.0.9"
   }
 }

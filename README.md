@@ -1,6 +1,6 @@
 # hashsigs-ts
 
-Hash-based signatures implementation in TypeScript, featuring WOTS+ (Winternitz One-Time Signature Plus).
+Hash-based signatures implementation in TypeScript, featuring WOTS+ (Winternitz One-Time Signature Plus) and SHRINCS (wasm-backed, via a subpath export).
 
 ## License
 
@@ -12,7 +12,77 @@ This program is free software: you can redistribute it and/or modify it under th
 ## Installation
 
 ```bash
-npm install hashsigs-ts
+npm install @quip.network/hashsigs
+```
+
+## Usage
+
+The package has two entry points with a uniform noble-style byte API —
+`Uint8Array` in, `Uint8Array` out:
+
+```typescript
+// WOTS+: pure TypeScript, synchronous. No wasm is loaded.
+import { WOTSPlus } from '@quip.network/hashsigs';
+
+// SHRINCS: wasm-backed (initialized at import), synchronous after import.
+import * as shrincs from '@quip.network/hashsigs/shrincs';
+```
+
+The wasm binary is only loaded (and only enters your bundle) if you import
+the `/shrincs` subpath.
+
+### SHRINCS
+
+```typescript
+import * as shrincs from '@quip.network/hashsigs/shrincs';
+
+const seed = crypto.getRandomValues(new Uint8Array(32));
+
+// `using` destroys the key handle (zeroizes wasm memory) at scope exit;
+// call keys.destroy() manually if you can't use `using`.
+using keys = shrincs.keygen(seed, 64); // 64 = stateful signature budget
+seed.fill(0); // the seed IS the key — wipe it once the handle exists
+
+const publicKey = keys.getPublicKey();
+const message = new TextEncoder().encode('hello');
+
+// Stateful signing consumes one leaf of the budget. Persist
+// nextStatefulLeafIndex BEFORE releasing the signature.
+const { signature, nextStatefulLeafIndex } = keys.signStateful(message);
+shrincs.verifyStateful(signature, message, publicKey); // true
+
+// Stateless (recovery-path) signing has no budget.
+const recovery = keys.signStateless(message);
+shrincs.verifyStateless(recovery, message, publicKey); // true
+
+// Transport/persist signatures and public keys as hex JSON:
+const wire = JSON.stringify(shrincs.utils.toHexJson(signature));
+const back = shrincs.utils.fromHexJson(JSON.parse(wire));
+```
+
+Signing keys are handles into wasm memory, not byte arrays — stateful
+signing mutates the leaf counter, and copyable secret bytes would invite
+leaf reuse (which is key compromise). `keys.export()` returns the
+versioned storage DTO for backup/migration: **it contains secret
+material — store encrypted**, and restore with
+`shrincs.importSigningKey(...)`, never by re-running `keygen`.
+
+Everything not wrapped by the facade (accounts, rotation, action
+contexts, message-hash functions, the hex-string API) remains available
+under `shrincs.raw`.
+
+### ESM-only note for `/shrincs`
+
+The `/shrincs` subpath is ESM-only; there is no CJS build, and its
+top-level await means `require()` of it can never work. From a CommonJS
+module, use a dynamic import inside an async function:
+
+```typescript
+async function main() {
+  const shrincs = await import('@quip.network/hashsigs/shrincs');
+  // ...
+}
+main();
 ```
 
 ## Development

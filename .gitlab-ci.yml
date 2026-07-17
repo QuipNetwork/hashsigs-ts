@@ -1,0 +1,141 @@
+# CI for hashsigs-ts.
+#
+# - On merge requests and the default branch: build + test (incl. the shrincs
+#   wasm smoke test) so regressions are caught before merge.
+# - On a version tag (e.g. v0.2.0): pack @quip.network/hashsigs at the tag's
+#   version and stage it to npm for maintainer approval.
+#
+# Publishing uses npm OIDC trusted publishing (tokenless): GitLab mints a
+# short-lived NPM_ID_TOKEN via `id_tokens`, npm exchanges it for publish
+# credentials, and provenance attestations are generated automatically. There
+# is no long-lived NPM_TOKEN. A "Trusted Publisher" must be configured on
+# npmjs.com for @quip.network/hashsigs (namespace/project/CI-file path) with
+# `npm stage publish` allowed. The package already exists on npm (0.1.0), so
+# no bootstrap publish is needed — but the existence guard below stays; it's
+# free.
+#
+# Unlike hashsigs-rs there is no Rust/wasm toolchain and no heavy build, so
+# every job runs on gitlab.com shared runners (`saas-linux-small-amd64`) —
+# npm OIDC trusted publishing only works there anyway, and one runner fleet
+# is one less moving part. Shared runners must be enabled on the project
+# (Settings -> CI/CD -> Runners).
+#
+# npm is upgraded to NPM_VERSION in the publish job because trusted
+# publishing needs >=11.5.1 and `npm stage publish` >=11.15.0, while the
+# node:22.14 image bundles npm 10.x.
+
+stages: [test, package, publish]
+
+variables:
+  NODE_VERSION: "22.14.0"
+  # npm >= 11.15.0 is required for `npm stage publish`; pin for reproducibility.
+  NPM_VERSION: "11.18.0"
+
+default:
+  tags: [saas-linux-small-amd64]
+
+# Assert the built dist/ has both entry points and that shrincs.mjs kept
+# @quip.network/hashsigs-wasm external (no wasm bytes bundled in). Guards the
+# tsup parallel-config clean race (see _prompt_planning/gaps.md #2) from ever
+# reaching a published artifact.
+.assert-dist:
+  script:
+    - |
+      set -euo pipefail
+      for f in dist/index.js dist/index.mjs dist/index.d.ts \
+               dist/shrincs.mjs dist/shrincs.d.mts; do
+        [ -f "$f" ] || { echo "ERROR: missing $f after build" >&2; exit 1; }
+      done
+      grep -q '@quip.network/hashsigs-wasm' dist/shrincs.mjs \
+        || { echo "ERROR: dist/shrincs.mjs does not re-export hashsigs-wasm (wasm inlined?)" >&2; exit 1; }
+
+test:
+  stage: test
+  image: node:${NODE_VERSION}
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    # npm ci pulls @quip.network/hashsigs-wasm@<lockfile pin> from the
+    # registry; any runner with registry access is fine.
+    - npm ci
+    - npm run build # tsup: index (cjs+esm) + shrincs (esm)
+    - !reference [.assert-dist, script]
+    - npx vitest run # incl. shrincs wasm smoke test
+
+# Build + pack on a tag; produces the publishable tarball as an artifact.
+build-package:
+  stage: package
+  image: node:${NODE_VERSION}
+  # Anchored semver, optional pre-release suffix (e.g. v0.2.0-rc1); rejects
+  # v1.2.3.4 / v1.2.3-foo trailing junk.
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/ # runs only on a semver version tag
+  script:
+    - npm ci
+    # Tag pipelines do not run `test`, so gate the release on the suite here.
+    - npx vitest run
+    - npm version "${CI_COMMIT_TAG#v}" --no-git-tag-version --allow-same-version # tag v0.2.0 -> 0.2.0
+    # `npm pack` runs prepack -> npm run build, then writes
+    # quip.network-hashsigs-<version>.tgz.
+    - npm pack
+    # The pack above rebuilt dist/ via prepack; re-assert on the freshly
+    # built tree AND on the tarball actually being shipped.
+    - !reference [.assert-dist, script]
+    - |
+      set -euo pipefail
+      TARBALL="$(ls quip.network-hashsigs-*.tgz)"
+      for f in package/dist/index.js package/dist/index.mjs package/dist/shrincs.mjs; do
+        tar -tzf "$TARBALL" | grep -qx "$f" \
+          || { echo "ERROR: $f missing from $TARBALL" >&2; exit 1; }
+      done
+  artifacts:
+    paths:
+      - quip.network-hashsigs-*.tgz
+    expire_in: 7 days
+
+# Stage the prebuilt tarball via OIDC; a maintainer approves with 2FA on
+# npmjs.com before it goes live. Publishing a tarball skips prepack, so the
+# runner needs only Node + npm.
+publish-npm:
+  stage: publish
+  image: node:${NODE_VERSION}
+  tags: [saas-linux-small-amd64] # gitlab.com shared runner; required for npm OIDC
+  # OIDC token for tokenless trusted publishing; npm auto-detects NPM_ID_TOKEN.
+  # SIGSTORE_ID_TOKEN enables the sigstore-signed provenance attestation.
+  id_tokens:
+    NPM_ID_TOKEN:
+      aud: "npm:registry.npmjs.org"
+    SIGSTORE_ID_TOKEN:
+      aud: sigstore
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/ # runs only on a semver version tag
+  dependencies: [build-package] # pull the tarball artifact
+  before_script:
+    - npm install -g "npm@${NPM_VERSION}"
+    - npm --version
+  script:
+    # Stage the release for maintainer approval (npm stage approve, 2FA).
+    # Prereleases (e.g. 0.2.0-rc1) must go to a non-`latest` dist-tag,
+    # derived from the prerelease identifier (rc1 -> rc, beta.2 -> beta).
+    - |
+      set -euo pipefail
+      PKG="$(node -p 'require("./package.json").name')"
+      # Leading ./ so npm treats this as a file, not a github owner/repo spec.
+      TARBALL="./$(ls quip.network-hashsigs-*.tgz)"
+      if ! npm view "$PKG" version >/dev/null 2>&1; then
+        echo "ERROR: $PKG is not on npm yet. Do the one-time bootstrap publish" >&2
+        echo "locally (npm publish, with 2FA), add the Trusted Publisher, then" >&2
+        echo "re-run this tag. CI only stages releases for existing packages." >&2
+        exit 1
+      fi
+      VERSION="${CI_COMMIT_TAG#v}"
+      DIST_TAG="latest"
+      case "$VERSION" in
+        *-*)
+          DIST_TAG="$(printf '%s' "${VERSION#*-}" | sed -E 's/[^A-Za-z].*$//')"
+          [ -n "$DIST_TAG" ] || DIST_TAG="next"
+          ;;
+      esac
+      echo "staging $TARBALL ($PKG@$VERSION) on dist-tag '$DIST_TAG'"
+      npm stage publish "$TARBALL" --access public --tag "$DIST_TAG"
