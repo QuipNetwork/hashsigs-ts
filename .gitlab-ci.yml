@@ -44,7 +44,7 @@ default:
   script:
     - |
       set -euo pipefail
-      for f in dist/index.js dist/index.mjs dist/index.d.ts \
+      for f in dist/index.js dist/index.mjs dist/index.d.ts dist/index.d.mts \
                dist/shrincs.mjs dist/shrincs.d.mts; do
         [ -f "$f" ] || { echo "ERROR: missing $f after build" >&2; exit 1; }
       done
@@ -87,8 +87,16 @@ build-package:
     - |
       set -euo pipefail
       TARBALL="$(ls quip.network-hashsigs-*.tgz)"
-      for f in package/dist/index.js package/dist/index.mjs package/dist/shrincs.mjs; do
-        tar -tzf "$TARBALL" | grep -qx "$f" \
+      # List the tarball ONCE and grep the captured text. Do not pipe tar
+      # into `grep -q` under pipefail: grep -q exits on first match, tar
+      # dies with SIGPIPE (141), pipefail fails the pipeline, and the
+      # "missing" branch fires for a file that IS present.
+      CONTENTS="$(tar -tzf "$TARBALL")"
+      for f in package/dist/index.js package/dist/index.mjs \
+               package/dist/index.d.ts package/dist/index.d.mts \
+               package/dist/shrincs.mjs package/dist/shrincs.d.mts \
+               package/COPYING; do
+        printf '%s\n' "$CONTENTS" | grep -qx "$f" \
           || { echo "ERROR: $f missing from $TARBALL" >&2; exit 1; }
       done
   artifacts:
