@@ -41,9 +41,9 @@
   "license": "AGPL-3.0-or-later",
   "repository": {
     "type": "git",
-    "url": "git+https://gitlab.com/quip.network/hashsigs-ts.git"
+    "url": "git+https://github.com/QuipNetwork/hashsigs-ts.git"
   },
-  "homepage": "https://gitlab.com/quip.network/hashsigs-ts",
+  "homepage": "https://github.com/QuipNetwork/hashsigs-ts",
   "publishConfig": {
     "access": "public"
   },
