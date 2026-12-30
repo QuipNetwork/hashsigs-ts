@@ -188,4 +188,37 @@ describe('WOTSPlus', () => {
             expect(isValidWithRand, `Randomized verification failed for ${vectorName}`).toBe(true);
         });
     });
+
+    it('should sign and verify with chainLen 4 across all byte values', () => {
+        const wotsPlus = new WOTSPlus(keccak_256, 32, 4);
+        const privateSeed = new Uint8Array(32).fill(1);
+        const publicSeed = new Uint8Array(32).fill(2);
+        const { publicKey, privateKey } = wotsPlus.generateKeyPair(privateSeed, publicSeed);
+
+        const msg = keccak_256(new TextEncoder().encode('hello'));
+        const signature = wotsPlus.sign(privateKey, publicSeed, msg);
+        expect(signature.length).toBe(wotsPlus.numSignatureChunks);
+        expect(wotsPlus.verify(publicKey, msg, signature)).toBe(true);
+
+        // Changing the final byte must invalidate the signature (proves all 32 bytes are read).
+        const tamperedTail = new Uint8Array(msg);
+        tamperedTail[31] ^= 0x01;
+        expect(wotsPlus.verify(publicKey, tamperedTail, signature)).toBe(false);
+
+        // All-0xFF message exercises maximum base-4 digits (3) in every chunk.
+        const maxMsg = new Uint8Array(32).fill(0xff);
+        const maxSig = wotsPlus.sign(privateKey, publicSeed, maxMsg);
+        expect(wotsPlus.verify(publicKey, maxMsg, maxSig)).toBe(true);
+
+        const publicKeyHash = publicKey.slice(wotsPlus.hashLen, wotsPlus.publicKeySize);
+        const randomizationElements = wotsPlus.generateRandomizationElements(publicSeed);
+        expect(
+            wotsPlus.verifyWithRandomizationElements(
+                publicKeyHash,
+                maxMsg,
+                maxSig,
+                randomizationElements
+            )
+        ).toBe(true);
+    });
 });

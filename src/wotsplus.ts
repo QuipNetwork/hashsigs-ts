@@ -341,19 +341,22 @@ export class WOTSPlus {
     // a public key segment at the end of the chain. Verification of a signature means using these
     // index into each hash chain to recompute the corresponding public key segment.
     private toBaseW(
-        message: Uint8Array, 
-        numChunks: number, 
-        basew: number[], 
+        message: Uint8Array,
+        numChunks: number,
+        basew: number[],
         offset: number
     ): void {
-        let index = 0;
+        let inIdx = 0;
+        let bits = 0;
+        let total = 0;
+        const mask = this.chainLen - 1;
         for (let i = 0; i < numChunks; i++) {
-            if (i % 2 === 0) {
-                basew[offset + i] = (message[index] >> 4) & 0xF;
-            } else {
-                basew[offset + i] = message[index] & 0xF;
-                index++;
+            if (bits === 0) {
+                total = message[inIdx++];
+                bits = 8;
             }
+            bits -= this.lgChainLen;
+            basew[offset + i] = (total >> bits) & mask;
         }
     }
 
