@@ -53,3 +53,5 @@ pnpm-debug.log*
 
 bun.lock
 package.lock
+# planning docs (local only)
+_prompt_planning/
